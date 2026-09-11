@@ -237,51 +237,25 @@ function doPost(e) {
       sheet.setFrozenRows(1);
     }
 
-    // Carpeta de fotos para esta auditoría: Auditorias/Fotos Auditorias/[Local]/[fecha]/
-    let auditFolder = null;
-    if (DRIVE_FOLDER_ID) {
-      try {
-        var rootDrive     = DriveApp.getFolderById(DRIVE_FOLDER_ID);
-        var fotosMainIt   = rootDrive.getFoldersByName('Fotos Auditorias');
-        var fotosMain     = fotosMainIt.hasNext() ? fotosMainIt.next() : rootDrive.createFolder('Fotos Auditorias');
-        var localFotosIt  = fotosMain.getFoldersByName(data.local);
-        var localFotos    = localFotosIt.hasNext() ? localFotosIt.next() : fotosMain.createFolder(data.local);
-        auditFolder = localFotos.createFolder(formatFechaISO(data.fecha));
-      } catch(e) { console.error('Drive folder error:', e); }
-    }
-
-    // Guardar auditoría: exige usuario activo. Las dos apps mandan `token`.
+    // ── Guardar auditoría: exige usuario activo. Las dos apps mandan `token`. ──
     var gaEmail2 = String(data.auditorEmail || '').toLowerCase().trim();
     var gaToken2 = String(data.token || '');
     if (!gaEmail2 || !gaToken2) return jsonResponse({ success: false, error: 'Faltan credenciales' });
-    var ssGa2 = SpreadsheetApp.openById(USUARIOS_SPREADSHEET_ID);
-    var shGa2 = ensureUsuariosSheet(ssGa2);
+    var ssGa2  = SpreadsheetApp.openById(USUARIOS_SPREADSHEET_ID);
+    var shGa2  = ensureUsuariosSheet(ssGa2);
     var rowGa2 = encontrarUsuarioRow(shGa2, gaEmail2);
     if (rowGa2 < 0) return jsonResponse({ success: false, error: 'Usuario no encontrado' });
     var dGa2 = shGa2.getRange(rowGa2, 1, 1, 8).getValues()[0];
     if (dGa2[4] !== gaToken2)  return jsonResponse({ success: false, error: 'Sin autorización' });
     if (dGa2[6] !== 'Activo')  return jsonResponse({ success: false, error: 'Usuario inactivo' });
 
-    // Construir filas
-    const rows = data.respuestas.map(r => {
-      var fotoURL = '';
-      if (auditFolder) {
-        // Soporte para múltiples fotos (fotosBase64) y compatibilidad con fotoBase64 único
-        var fotoSources = r.fotosBase64 && r.fotosBase64.length
-          ? r.fotosBase64
-          : (r.fotoBase64 ? [{ base64: r.fotoBase64, nombre: r.fotoNombre || 'foto.jpg' }] : []);
-        var urls = [];
-        fotoSources.forEach(function(foto, idx) {
-          if (!foto.base64) return;
-          try {
-            var blob = Utilities.newBlob(Utilities.base64Decode(foto.base64), 'image/jpeg', foto.nombre || ('foto_' + (idx+1) + '.jpg'));
-            var file = auditFolder.createFile(blob);
-            file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
-            urls.push(file.getUrl());
-          } catch(imgErr) { console.error('Foto error:', imgErr); }
-        });
-        fotoURL = urls.join(',');
-      }
+    // ── Construir filas SIN tocar Drive. La columna N (foto) va vacía por ahora. ──
+    var fotosPorFila = [];   // índice de fila -> array de {base64, nombre}
+    const rows = data.respuestas.map(function(r, ri) {
+      var fotoSources = (r.fotosBase64 && r.fotosBase64.length)
+        ? r.fotosBase64
+        : (r.fotoBase64 ? [{ base64: r.fotoBase64, nombre: r.fotoNombre || 'foto.jpg' }] : []);
+      fotosPorFila[ri] = fotoSources.filter(function(f) { return f && f.base64; });
       return [
         data.auditId, data.fecha, data.hora,
         data.auditor,
@@ -290,45 +264,123 @@ function doPost(e) {
         r.categoria, r.subcategoria, r.control, r.importancia,
         r.explicacion, r.respuesta,
         r.headcount ? Object.entries(r.headcount).map(function(e){ return e[0].replace(/_/g,' ') + ': ' + e[1]; }).join(' | ') : (r.observacion || ''),
-        fotoURL,
+        '',                                     // col N — URL Foto: se completa después
         data.auditorEmail || '',
-        data.puntaje?.pct    ?? '',             // col P — Puntaje %
-        data.puntaje?.nivel  || '',             // col Q — Nivel
-        data.puntaje?.reprobado ? 'Sí' : 'No', // col R — Reprobado
-        data.acompanante ? (data.acompanante + (data.posicionAcompanante ? '|||' + data.posicionAcompanante : '')) : '', // col S — Acompañante|||Posición
-        data.tipoAuditoria || 'Oficial',        // col T — Tipo
-        (r.rawValor != null && r.rawValor !== '') ? String(r.rawValor) : (r.fechaRaw || ''), // col U — valor crudo (número o fecha)
+        data.puntaje?.pct    ?? '',
+        data.puntaje?.nivel  || '',
+        data.puntaje?.reprobado ? 'Sí' : 'No',
+        data.acompanante ? (data.acompanante + (data.posicionAcompanante ? '|||' + data.posicionAcompanante : '')) : '',
+        data.tipoAuditoria || 'Oficial',
+        (r.rawValor != null && r.rawValor !== '') ? String(r.rawValor) : (r.fechaRaw || ''),
       ];
     });
 
+    // ── Escribir las filas YA, bajo lock. Esto es lo que el cliente está esperando. ──
+    var startRow = 0;
     if (rows.length > 0) {
-      var startRow = sheet.getLastRow() + 1;
-      sheet.getRange(startRow, 1, rows.length, 21).setValues(rows);
-      // Force text format on Respuesta (col 12), Observación (col 13), y RawValor (col 21)
+      var lock = LockService.getScriptLock();
+      try {
+        lock.waitLock(30000);
+      } catch(lockErr) {
+        return jsonResponse({ success: false, error: 'El servidor está ocupado, reintentá en unos segundos' });
+      }
+      try {
+        // Idempotencia: si este auditId ya está escrito, no duplicar.
+        var lastRowDup = sheet.getLastRow();
+        if (lastRowDup >= 2) {
+          var idsDup = sheet.getRange(2, 1, lastRowDup - 1, 1).getValues();
+          for (var di = 0; di < idsDup.length; di++) {
+            if (String(idsDup[di][0]) === String(data.auditId)) {
+              return jsonResponse({ success: true, auditId: data.auditId, duplicate: true, rows: 0 });
+            }
+          }
+        }
+        startRow = sheet.getLastRow() + 1;
+        sheet.getRange(startRow, 1, rows.length, 21).setValues(rows);
+        SpreadsheetApp.flush();
+      } finally {
+        lock.releaseLock();
+      }
+
       sheet.getRange(startRow, 12, rows.length, 2).setNumberFormat('@');
       sheet.getRange(startRow, 21, rows.length, 1).setNumberFormat('@');
       colorearDesvios(sheet, rows);
-      // Invalidar caché de auditorías y dashboard del auditor y del admin
+
       if (data.auditorEmail) {
         cacheRemoveKey('aud_' + data.auditorEmail.toLowerCase());
         cacheRemoveKey('db_'  + data.auditorEmail.toLowerCase());
       }
       cacheRemoveKey('aud_all');
-            try {
-              var ssInv = SpreadsheetApp.openById(USUARIOS_SPREADSHEET_ID);
-              var shInv = ssInv.getSheetByName(USUARIOS_SHEET);
-              if (shInv && shInv.getLastRow() > 1) {
-                var invData = shInv.getRange(2, 1, shInv.getLastRow() - 1, 8).getValues();
-                invData.forEach(function(ur) {
-                  if (ur[2] === 'Admin' && ur[6] === 'Activo') {
-                    var ae = (ur[0]||'').toLowerCase();
-                    cacheRemoveKey('db_' + ae + '_Oficial');
-                    cacheRemoveKey('db_' + ae + '_Informal');
-                    cacheRemoveKey('db_' + ae);
-                  }
-                });
+      try {
+        var ssInv = SpreadsheetApp.openById(USUARIOS_SPREADSHEET_ID);
+        var shInv = ssInv.getSheetByName(USUARIOS_SHEET);
+        if (shInv && shInv.getLastRow() > 1) {
+          var invData = shInv.getRange(2, 1, shInv.getLastRow() - 1, 8).getValues();
+          invData.forEach(function(ur) {
+            if (ur[2] === 'Admin' && ur[6] === 'Activo') {
+              var ae = (ur[0]||'').toLowerCase();
+              cacheRemoveKey('db_' + ae + '_Oficial');
+              cacheRemoveKey('db_' + ae + '_Informal');
+              cacheRemoveKey('db_' + ae);
+            }
+          });
+        }
+      } catch(invErr) { console.error('cache invalidation error:', invErr); }
+    }
+
+    // ── Recién ahora: subir las fotos y completar la columna N. ──
+    // La auditoría ya existe en la hoja. Si esto falla, la auditoría NO se pierde.
+    var fotosOk = 0, fotosFallidas = 0;
+    var totalFotos = fotosPorFila.reduce(function(a, f) { return a + (f ? f.length : 0); }, 0);
+    if (startRow > 0 && totalFotos > 0 && DRIVE_FOLDER_ID) {
+      var auditFolder = null;
+      try {
+        var rootDrive    = DriveApp.getFolderById(DRIVE_FOLDER_ID);
+        var fotosMainIt  = rootDrive.getFoldersByName('Fotos Auditorias');
+        var fotosMain    = fotosMainIt.hasNext() ? fotosMainIt.next() : rootDrive.createFolder('Fotos Auditorias');
+        var localFotosIt = fotosMain.getFoldersByName(data.local);
+        var localFotos   = localFotosIt.hasNext() ? localFotosIt.next() : fotosMain.createFolder(data.local);
+        var fechaCarpeta = formatFechaISO(data.fecha);
+        var diaIt        = localFotos.getFoldersByName(fechaCarpeta);
+        auditFolder      = diaIt.hasNext() ? diaIt.next() : localFotos.createFolder(fechaCarpeta);
+      } catch(e) { console.error('Drive folder error:', e); }
+
+      if (auditFolder) {
+        var colN = [];
+        for (var fi = 0; fi < rows.length; fi++) {
+          var fuentes = fotosPorFila[fi] || [];
+          var urls = [];
+          for (var fj = 0; fj < fuentes.length; fj++) {
+            var okFoto = false;
+            for (var intento = 0; intento < 2 && !okFoto; intento++) {
+              try {
+                var blob = Utilities.newBlob(
+                  Utilities.base64Decode(fuentes[fj].base64),
+                  'image/jpeg',
+                  fuentes[fj].nombre || ('foto_' + (fj + 1) + '.jpg')
+                );
+                var file = auditFolder.createFile(blob);
+                file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+                urls.push(file.getUrl());
+                okFoto = true;
+                fotosOk++;
+              } catch(imgErr) {
+                console.error('Foto error (intento ' + (intento + 1) + '):', imgErr);
+                if (intento === 0) Utilities.sleep(1500);
               }
-            } catch(invErr) { console.error('cache invalidation error:', invErr); } // dashboard admin uses db_<adminEmail>, but we don't know it — TTL will expire
+            }
+            if (!okFoto) { fotosFallidas++; urls.push('ERROR_FOTO'); }
+          }
+          var valorN = urls.join(',');
+          colN.push([valorN]);
+          rows[fi][13] = valorN;   // para que el PDF y el mail salgan con las fotos
+        }
+        try {
+          sheet.getRange(startRow, 14, colN.length, 1).setValues(colN);
+        } catch(colErr) { console.error('Error escribiendo col N:', colErr); }
+      } else {
+        fotosFallidas = totalFotos;
+      }
     }
 
     // Marcar visita del calendario como Realizada si existe una Pendiente para este local+fecha+auditor
@@ -369,7 +421,7 @@ function doPost(e) {
       }
     }
 
-    return jsonResponse({ success: true, auditId: data.auditId, rows: rows.length, email: emailStatus, desviosRepetidos: desviosRepetidos });
+    return jsonResponse({ success: true, auditId: data.auditId, rows: rows.length, email: emailStatus, desviosRepetidos: desviosRepetidos, fotosOk: fotosOk, fotosFallidas: fotosFallidas });
   } catch(err) {
     console.error('Error doPost:', err);
     return jsonResponse({ success: false, error: err.message });
@@ -1465,12 +1517,19 @@ function doGet(e) {
     var vId = e.parameter.auditId || '';
     if (!vId) return jsonResponse({ found: false, error: 'Falta auditId' });
     try {
-      var ssV    = SpreadsheetApp.openById(SPREADSHEET_ID);
-      var shV    = ssV.getSheetByName(SHEET_NAME);
+      var ssV = SpreadsheetApp.openById(SPREADSHEET_ID);
+      var shV = ssV.getSheetByName(SHEET_NAME);
       if (!shV || shV.getLastRow() < 2) return jsonResponse({ found: false });
-      var ids = shV.getRange(2, 1, shV.getLastRow() - 1, 1).getValues();
-      var found = ids.some(function(r) { return String(r[0]) === vId; });
-      return jsonResponse({ found: found });
+      var datosV = shV.getRange(2, 1, shV.getLastRow() - 1, 14).getValues();
+      var filas = 0, conFoto = 0, conError = 0;
+      for (var vi = 0; vi < datosV.length; vi++) {
+        if (String(datosV[vi][0]) !== vId) continue;
+        filas++;
+        var uf = String(datosV[vi][13] || '');
+        if (uf.indexOf('ERROR_FOTO') >= 0) conError++;
+        else if (uf) conFoto++;
+      }
+      return jsonResponse({ found: filas > 0, filas: filas, conFoto: conFoto, conError: conError });
     } catch(err) { return jsonResponse({ found: false, error: err.message }); }
   }
 

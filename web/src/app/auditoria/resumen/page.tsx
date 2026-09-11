@@ -102,7 +102,7 @@ function ResumenContent() {
   }
 
   const handleEnviar = async () => {
-    if (!auditoria.local || !sesion) return;
+    if (!auditoria.local || !sesion || enviando) return;
     setEnviando(true);
     setError('');
 
@@ -136,11 +136,14 @@ function ResumenContent() {
     }
 
     setVerificando(true);
-    const llego = await verificarEnvio(auditoria.auditId);
+    const verificacion = await verificarEnvio(auditoria.auditId);
     setVerificando(false);
     setEnviando(false);
 
-    if (llego) {
+    if (verificacion.found) {
+      if (verificacion.conError > 0) {
+        alert(`La auditoría se guardó correctamente, pero ${verificacion.conError} foto(s) no se pudieron subir. Avisale al administrador.`);
+      }
       borrarBorrador();
       sessionStorage.setItem('audit_emailStatus', 'enviado (confirmado por verificación)');
       limpiar(['historial', 'dashboard']);

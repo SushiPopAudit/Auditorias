@@ -26,7 +26,9 @@ const state = {
 
   // Submit
   submitting:      false,
+  enviando:        false,
   auditId:         '',
+  auditIdEnCurso:  '',
   error:           '',
   returnScreen:    '',
   sendUnconfirmed: false,
@@ -4975,6 +4977,9 @@ function attachListeners() {
       if (!raw) { alert('No hay borrador para reenviar.'); return; }
       const draft = JSON.parse(raw);
       if (!draft.local) return;
+      if (draft.fotosDescartadas) {
+        if (!confirm('Este borrador ya no conserva las fotos (no entraban en la memoria del teléfono). Si reenviás, la auditoría va a quedar sin fotos.\n\n¿Reenviar igual?')) return;
+      }
       const cats = buildCategories(draft.local.isCausa);
       Object.assign(state, {
         auditor:             draft.auditor             || state.auditor,
@@ -4988,6 +4993,7 @@ function attachListeners() {
         questionIndex:       draft.questionIndex       || 0,
         answers:             draft.answers             || {},
         skipped:             draft.skipped             || {},
+        auditIdEnCurso:      draft.auditIdEnCurso      || '',
         sendUnconfirmed:     false,
       });
       submitAudit();
@@ -5252,7 +5258,16 @@ function attachListeners() {
     setState({ screen: 'success', sendUnconfirmed: false });
   });
 
-  on('btn-submit',    'click', submitAudit);
+  on('btn-submit', 'click', () => {
+    const btnSubmit = document.getElementById('btn-submit');
+    if (btnSubmit) { btnSubmit.disabled = true; btnSubmit.textContent = 'Enviando...'; }
+    submitAudit().finally(() => {
+      if (btnSubmit && state.enviando === false) {
+        btnSubmit.disabled = false;
+        btnSubmit.textContent = 'Enviar ✓';
+      }
+    });
+  });
   on('btn-new-audit', 'click', () => {
     Object.assign(state, {
       screen: 'welcome', local: null, acompanante: '', posicionAcompanante: '',
@@ -6147,6 +6162,8 @@ function guardarBorrador() {
       questionIndex:       state.questionIndex,
       answers:             state.answers,
       skipped:             state.skipped,
+      auditIdEnCurso:      state.auditIdEnCurso || '',
+      fotosDescartadas:    false,
     };
     const json = JSON.stringify(draft);
     if (json.length <= 4 * 1024 * 1024) {
@@ -6163,6 +6180,7 @@ function guardarBorrador() {
         answersSinFotos[qid] = a;
       });
       slim.answers = answersSinFotos;
+      slim.fotosDescartadas = true;
       try { localStorage.setItem('audit_draft', JSON.stringify(slim)); } catch(e2) {}
     }
   } catch(e) {}
@@ -6172,6 +6190,7 @@ function borrarBorrador() {
   try { localStorage.removeItem('audit_draft'); } catch(e) {}
   try { localStorage.removeItem('audit_unconfirmed'); } catch(e) {}
   state.editingAuditId = '';
+  state.auditIdEnCurso = '';
 }
 
 function exportarBorrador() {
@@ -6239,7 +6258,17 @@ function mostrarTextoExportado(txt) {
 // ENVIAR AUDITORÍA
 // ============================================================
 async function submitAudit() {
-  const auditId = `AUD_${state.local.nombre.replace(/\s+/g,'_')}_${Date.now()}`;
+  if (state.enviando) return;
+  state.enviando = true;
+
+  // El auditId se genera UNA vez por auditoría y se reutiliza en todos los reintentos.
+  // Así el backend reconoce el duplicado y no vuelve a escribir las filas.
+  let auditId = state.auditIdEnCurso;
+  if (!auditId) {
+    auditId = `AUD_${state.local.nombre.replace(/\s+/g,'_')}_${Date.now()}`;
+    state.auditIdEnCurso = auditId;
+    guardarBorrador();
+  }
 
   const allQs = state.categories.flatMap(c => c.questions);
   const respuestas = allQs.map(q => {
@@ -6313,7 +6342,7 @@ async function submitAudit() {
     } else {
       // ── NUEVA AUDITORÍA ──────────────────────────────────────
       const controller = new AbortController();
-      const timeoutId  = setTimeout(() => controller.abort(), 45000);
+      const timeoutId  = setTimeout(() => controller.abort(), 90000);
       const sendStart  = Date.now();
       try {
         await fetch(CONFIG.appsScriptURL, {
@@ -6333,12 +6362,24 @@ async function submitAudit() {
 
       overlay.querySelector('.overlay-text').textContent = 'Verificando que llegó al servidor...';
       let confirmed = false;
-      for (let i = 0; i < 4; i++) {
-        await new Promise(r => setTimeout(r, 6000));
+      // Con el backend arreglado la fila aparece en 3-5 s. Chequeamos antes y durante más tiempo.
+      for (let i = 0; i < 20; i++) {
+        await new Promise(r => setTimeout(r, i === 0 ? 3000 : 4000));
         try {
           const vRes = await callAPI({ action: 'verificarAudit', auditId });
-          if (vRes.found) { confirmed = true; break; }
+          if (vRes.found) {
+            confirmed = true;
+            if (vRes.conError > 0) {
+              setTimeout(() => alert(
+                'La auditoría se guardó correctamente, pero ' + vRes.conError +
+                ' foto(s) no se pudieron subir. Avisale al administrador.'
+              ), 400);
+            }
+            break;
+          }
         } catch(e) { /* red inestable, reintentar */ }
+        overlay.querySelector('.overlay-text').textContent =
+          'Verificando que llegó al servidor... (' + (i + 1) + ')';
       }
 
       if (confirmed) {
@@ -6355,6 +6396,7 @@ async function submitAudit() {
     alert('Error al enviar: ' + err.message);
   } finally {
     overlay.remove();
+    state.enviando = false;
   }
 }
 

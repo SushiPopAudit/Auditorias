@@ -45,19 +45,24 @@ export interface EnvioParams {
   preguntasMap:        Record<string, Pregunta>;
 }
 
-/** Verifica si una auditoría llegó al servidor. Reintenta hasta 4 veces cada 6s. */
-export async function verificarEnvio(auditId: string, intentos = 4): Promise<boolean> {
+export interface VerificacionResult {
+  found:    boolean;
+  conError: number;
+}
+
+/** Verifica si una auditoría llegó al servidor. Primer chequeo a los 3s, luego cada 4s hasta 20 intentos. */
+export async function verificarEnvio(auditId: string, intentos = 20): Promise<VerificacionResult> {
   for (let i = 0; i < intentos; i++) {
+    await new Promise(r => setTimeout(r, i === 0 ? 3000 : 4000));
     try {
       const res = await fetch(`${URL}?action=verificarAudit&auditId=${encodeURIComponent(auditId)}`, { redirect: 'follow' });
       const data = await res.json();
-      if (data.found) return true;
+      if (data.found) return { found: true, conError: data.conError ?? 0 };
     } catch {
       // seguir intentando
     }
-    if (i < intentos - 1) await new Promise(r => setTimeout(r, 6000));
   }
-  return false;
+  return { found: false, conError: 0 };
 }
 
 export async function enviarAuditoria(p: EnvioParams): Promise<EnvioResult> {
